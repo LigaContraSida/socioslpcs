@@ -85,6 +85,20 @@ export const AdminPage: React.FC<AdminPageProps> = ({
   const [adminQuotaFilter, setAdminQuotaFilter] = useState<'all' | 'pendente' | 'pago' | 'cancelado'>('all');
   const [adminQuotaSearch, setAdminQuotaSearch] = useState('');
   const [confirmingQuotaId, setConfirmingQuotaId] = useState<number | null>(null);
+  const [euPagoConfig, setEuPagoConfig] = useState<{
+    configured: boolean;
+    env: 'sandbox' | 'production';
+    hasApiKey: boolean;
+    hasWebhookKey: boolean;
+    apiKeyMasked: string | null;
+    defaultEntity: string;
+  } | null>(null);
+  const [euPagoOpen, setEuPagoOpen] = useState(false);
+  const [euPagoEnv, setEuPagoEnv] = useState<'sandbox' | 'production'>('sandbox');
+  const [euPagoApiKey, setEuPagoApiKey] = useState('');
+  const [euPagoWebhookKey, setEuPagoWebhookKey] = useState('');
+  const [euPagoEntity, setEuPagoEntity] = useState('11249');
+  const [euPagoSaving, setEuPagoSaving] = useState(false);
   const [summaryData, setSummaryData] = useState<any | null>(null);
   const [usersList, setUsersList] = useState<any[]>([]);
   const [partnersList, setPartnersList] = useState<any[]>([]);
@@ -359,8 +373,9 @@ export const AdminPage: React.FC<AdminPageProps> = ({
       fetch('/api/admin/inquiries', { credentials: 'same-origin' }).then((r) => r.json()),
       fetch('/api/admin/email-notifications', { credentials: 'same-origin' }).then((r) => r.json()),
       fetch('/api/admin/quotas', { credentials: 'same-origin' }).then((r) => r.json()),
+      fetch('/api/admin/eupago/config', { credentials: 'same-origin' }).then((r) => r.json()),
     ])
-      .then(([summary, users, partners, inquiries, emailNotifs, quotas]) => {
+      .then(([summary, users, partners, inquiries, emailNotifs, quotas, eupago]) => {
         setSummaryData(summary);
         if (summary.recentLogs) setAuditLogs(summary.recentLogs);
         setUsersList(users.users || []);
@@ -370,6 +385,11 @@ export const AdminPage: React.FC<AdminPageProps> = ({
         if (emailNotifs.config) setEmailConfig(emailNotifs.config);
         if (quotas.quotas) setAdminQuotasList(quotas.quotas);
         if (quotas.metrics) setAdminQuotasMetrics(quotas.metrics);
+        if (eupago && typeof eupago.configured === 'boolean') {
+          setEuPagoConfig(eupago);
+          setEuPagoEnv(eupago.env || 'sandbox');
+          setEuPagoEntity(eupago.defaultEntity || '11249');
+        }
         setLoading(false);
       })
       .catch((err) => {
@@ -1506,17 +1526,152 @@ export const AdminPage: React.FC<AdminPageProps> = ({
                     <TrendingUp className="w-4 h-4 text-stone-400" />
                   </div>
                   <div className="text-2xl font-mono font-bold text-[#141619] tabular-nums">
-                    {adminQuotasMetrics.revenue.toFixed(2)} €
+                    {adminQuotasMetrics.revenue_euros} €
                   </div>
                   <span className="text-xs text-stone-500 mt-1 block">Fundos angariados LPCS</span>
                 </div>
+              </div>
+
+              {/* Integração Gateway EuPago */}
+              <div className="bg-white rounded-xl border border-stone-200 overflow-hidden">
+                <div className="p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-[#FAF8F5]/70">
+                  <div className="flex items-center gap-3">
+                    <div className={`w-2.5 h-2.5 rounded-full shrink-0 ${euPagoConfig?.configured ? 'bg-emerald-500' : 'bg-amber-500'}`} />
+                    <div>
+                      <div className="text-xs font-bold text-[#141619] flex items-center gap-2">
+                        <span>Integração Gateway EuPago (Multibanco · MB WAY · Cartão)</span>
+                        <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${
+                          euPagoConfig?.configured
+                            ? 'bg-emerald-100 text-emerald-800'
+                            : 'bg-amber-100 text-amber-800'
+                        }`}>
+                          {euPagoConfig?.configured
+                            ? `API Ligada (${euPagoConfig.env === 'production' ? 'Produção' : 'Sandbox'})`
+                            : 'Modo Sandbox Local'}
+                        </span>
+                      </div>
+                      <p className="text-[11px] text-stone-500 mt-0.5">
+                        Webhook automático: <code className="font-mono bg-stone-200/70 px-1.5 py-0.5 rounded text-[#141619]">{window.location.origin}/api/webhooks/eupago</code>
+                      </p>
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        navigator.clipboard.writeText(`${window.location.origin}/api/webhooks/eupago`);
+                        showToast('URL de Webhook EuPago copiado!');
+                      }}
+                      className="px-3 py-1.5 rounded-lg border border-stone-300 bg-white hover:bg-stone-50 text-xs font-semibold text-stone-700"
+                    >
+                      Copiar Webhook URL
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setEuPagoOpen((v) => !v)}
+                      className="px-3 py-1.5 rounded-lg bg-[#141619] hover:bg-stone-800 text-white text-xs font-semibold"
+                    >
+                      {euPagoOpen ? 'Fechar Configuração' : 'Configurar EuPago'}
+                    </button>
+                  </div>
+                </div>
+
+                {euPagoOpen && (
+                  <form
+                    onSubmit={async (e) => {
+                      e.preventDefault();
+                      setEuPagoSaving(true);
+                      try {
+                        const res = await fetch('/api/admin/eupago/config', {
+                          method: 'POST',
+                          credentials: 'same-origin',
+                          headers: { 'Content-Type': 'application/json' },
+                          body: JSON.stringify({
+                            env: euPagoEnv,
+                            apiKey: euPagoApiKey || undefined,
+                            webhookKey: euPagoWebhookKey || undefined,
+                            defaultEntity: euPagoEntity,
+                          }),
+                        });
+                        const data = await res.json();
+                        if (res.ok && data.config) {
+                          setEuPagoConfig(data.config);
+                          setEuPagoApiKey('');
+                          setEuPagoWebhookKey('');
+                          showToast(data.message || 'Configuração EuPago guardada.');
+                          setEuPagoOpen(false);
+                        } else {
+                          showToast(data.error || 'Erro ao guardar configuração EuPago.');
+                        }
+                      } catch {
+                        showToast('Falha de rede ao guardar configuração EuPago.');
+                      } finally {
+                        setEuPagoSaving(false);
+                      }
+                    }}
+                    className="p-4 border-t border-stone-200 bg-white grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs"
+                  >
+                    <div>
+                      <label className="block font-semibold text-stone-700 mb-1">Ambiente EuPago</label>
+                      <select
+                        value={euPagoEnv}
+                        onChange={(e) => setEuPagoEnv(e.target.value as 'sandbox' | 'production')}
+                        className="w-full p-2 rounded-lg border border-stone-300 bg-white"
+                      >
+                        <option value="sandbox">Sandbox (Testes)</option>
+                        <option value="production">Produção (Real)</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block font-semibold text-stone-700 mb-1">
+                        ApiKey EuPago {euPagoConfig?.apiKeyMasked ? `(${euPagoConfig.apiKeyMasked})` : ''}
+                      </label>
+                      <input
+                        type="password"
+                        value={euPagoApiKey}
+                        onChange={(e) => setEuPagoApiKey(e.target.value)}
+                        placeholder={euPagoConfig?.hasApiKey ? 'Deixe vazio para manter atual' : 'Cole a sua ApiKey EuPago'}
+                        className="w-full p-2 rounded-lg border border-stone-300 font-mono"
+                      />
+                    </div>
+                    <div>
+                      <label className="block font-semibold text-stone-700 mb-1">Chave Callback / Webhook (opcional)</label>
+                      <input
+                        type="password"
+                        value={euPagoWebhookKey}
+                        onChange={(e) => setEuPagoWebhookKey(e.target.value)}
+                        placeholder={euPagoConfig?.hasWebhookKey ? 'Configurada (vazio para manter)' : 'Chave secreta do canal'}
+                        className="w-full p-2 rounded-lg border border-stone-300 font-mono"
+                      />
+                    </div>
+                    <div className="flex flex-col justify-between gap-2">
+                      <div>
+                        <label className="block font-semibold text-stone-700 mb-1">Entidade Multibanco</label>
+                        <input
+                          type="text"
+                          value={euPagoEntity}
+                          onChange={(e) => setEuPagoEntity(e.target.value)}
+                          placeholder="11249"
+                          className="w-full p-2 rounded-lg border border-stone-300 font-mono"
+                        />
+                      </div>
+                      <button
+                        type="submit"
+                        disabled={euPagoSaving}
+                        className="w-full py-2 px-3 rounded-lg bg-[#C81E2B] hover:bg-[#A11622] text-white font-bold"
+                      >
+                        {euPagoSaving ? 'A guardar...' : 'Guardar Credenciais EuPago'}
+                      </button>
+                    </div>
+                  </form>
+                )}
               </div>
 
               {/* Filters and search */}
               <div className="bg-white rounded-xl border border-stone-200 p-4 flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-4">
                 <div className="flex items-center gap-2 overflow-x-auto pb-1 sm:pb-0">
                   {[
-                    { id: 'todos', label: 'Todas', count: adminQuotasMetrics.total },
+                    { id: 'all', label: 'Todas', count: adminQuotasMetrics.total },
                     { id: 'pendente', label: 'Pendentes', count: adminQuotasMetrics.pending, highlight: adminQuotasMetrics.pending > 0 },
                     { id: 'pago', label: 'Pagas', count: adminQuotasMetrics.paid },
                     { id: 'cancelado', label: 'Canceladas', count: adminQuotasMetrics.cancelled },

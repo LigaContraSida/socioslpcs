@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import {
   X,
   CreditCard,
@@ -9,9 +9,10 @@ import {
   Copy,
   Check,
   AlertTriangle,
-  ArrowRight,
   ShieldCheck,
   FileText,
+  ExternalLink,
+  RefreshCw,
 } from 'lucide-react';
 import confetti from 'canvas-confetti';
 
@@ -26,6 +27,8 @@ interface QuotaPaymentModalProps {
     reference: string;
     payment_details?: any;
     valid_until_expected?: string;
+    gateway?: string;
+    mode?: 'live_api' | 'local_sandbox';
   } | null;
   onClose: () => void;
   onSuccess: (updatedQuota: any) => void;
@@ -38,23 +41,55 @@ export const QuotaPaymentModal: React.FC<QuotaPaymentModalProps> = ({
   onSuccess,
 }) => {
   const [copiedField, setCopiedField] = useState<string | null>(null);
-  const [processing, setProcessing] = useState(false);
   const [paymentSuccess, setPaymentSuccess] = useState(false);
   const [successInfo, setSuccessInfo] = useState<any>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [countdown, setCountdown] = useState<number>(300); // 5 min para MB WAY
+  const [checkingNow, setCheckingNow] = useState(false);
+
+  const checkPaymentStatus = useCallback(async () => {
+    if (!quotaData?.quota_id || paymentSuccess) return;
+    try {
+      setCheckingNow(true);
+      const res = await fetch(`/api/quotas/${quotaData.quota_id}/status`, {
+        credentials: 'same-origin',
+      });
+      if (!res.ok) return;
+      const data = await res.json();
+
+      if (data.paid || data.status === 'pago') {
+        setPaymentSuccess(true);
+        setSuccessInfo(data);
+        onSuccess(data.quota);
+        confetti({
+          particleCount: 100,
+          spread: 70,
+          origin: { y: 0.6 },
+        });
+      } else if (data.status === 'cancelado') {
+        setErrorMessage('Este pedido de pagamento foi cancelado.');
+      }
+    } catch {
+      // silent retry on next poll interval
+    } finally {
+      setCheckingNow(false);
+    }
+  }, [quotaData?.quota_id, paymentSuccess, onSuccess]);
 
   useEffect(() => {
     if (!open) {
       setPaymentSuccess(false);
       setSuccessInfo(null);
       setErrorMessage(null);
-      setProcessing(false);
     } else {
       setCountdown(300);
+      if (quotaData?.status === 'pago') {
+        setPaymentSuccess(true);
+      }
     }
-  }, [open]);
+  }, [open, quotaData?.quota_id, quotaData?.status]);
 
+  // Countdown para MB WAY
   useEffect(() => {
     if (open && quotaData?.payment_method === 'mbway' && !paymentSuccess) {
       const timer = setInterval(() => {
@@ -62,7 +97,22 @@ export const QuotaPaymentModal: React.FC<QuotaPaymentModalProps> = ({
       }, 1000);
       return () => clearInterval(timer);
     }
-  }, [open, quotaData, paymentSuccess]);
+  }, [open, quotaData?.payment_method, paymentSuccess]);
+
+  // Polling automático para confirmação pós-pagamento (Webhook EuPago ou validação Admin)
+  useEffect(() => {
+    if (!open || !quotaData?.quota_id || paymentSuccess) return;
+
+    checkPaymentStatus();
+    const interval = setInterval(checkPaymentStatus, 2500);
+    const onFocus = () => checkPaymentStatus();
+    window.addEventListener('focus', onFocus);
+
+    return () => {
+      clearInterval(interval);
+      window.removeEventListener('focus', onFocus);
+    };
+  }, [open, quotaData?.quota_id, paymentSuccess, checkPaymentStatus]);
 
   if (!open || !quotaData) return null;
 
@@ -70,40 +120,6 @@ export const QuotaPaymentModal: React.FC<QuotaPaymentModalProps> = ({
     navigator.clipboard.writeText(text);
     setCopiedField(fieldName);
     setTimeout(() => setCopiedField(null), 2000);
-  };
-
-  const handleConfirmSimulation = async () => {
-    setProcessing(true);
-    setErrorMessage(null);
-
-    try {
-      const res = await fetch(`/api/quotas/${quotaData.quota_id}/confirm-simulation`, {
-        method: 'POST',
-        credentials: 'same-origin',
-      });
-      const data = await res.json();
-
-      if (!res.ok) {
-        setErrorMessage(data.error || 'Falha ao confirmar o pagamento.');
-        setProcessing(false);
-        return;
-      }
-
-      setProcessing(false);
-      setPaymentSuccess(true);
-      setSuccessInfo(data);
-      onSuccess(data.quota);
-
-      confetti({
-        particleCount: 100,
-        spread: 70,
-        origin: { y: 0.6 },
-      });
-    } catch (err) {
-      console.error('Confirmation simulation error:', err);
-      setErrorMessage('Erro de comunicação ao processar confirmação bancária.');
-      setProcessing(false);
-    }
   };
 
   const details = quotaData.payment_details || {};
@@ -130,7 +146,7 @@ export const QuotaPaymentModal: React.FC<QuotaPaymentModalProps> = ({
             </div>
             <div>
               <h3 className="font-display text-base font-bold text-[#141619]">
-                Plataforma de Pagamento de Quotas
+                Pagamento via Plataforma EuPago
               </h3>
               <p className="text-[11px] text-stone-500">
                 Liga Portuguesa Contra a SIDA · NIPC 502 665 548
@@ -149,17 +165,17 @@ export const QuotaPaymentModal: React.FC<QuotaPaymentModalProps> = ({
         {/* Content */}
         <div className="p-6 space-y-5">
           {paymentSuccess ? (
-            /* Sucesso de Pagamento */
+            /* Sucesso Automático de Pagamento */
             <div className="text-center py-4 space-y-4">
               <div className="w-14 h-14 bg-emerald-100 text-emerald-600 rounded-full flex items-center justify-center mx-auto">
                 <CheckCircle2 className="w-8 h-8" />
               </div>
               <div>
                 <h4 className="font-display text-xl font-bold text-[#141619]">
-                  Pagamento Confirmado e Processado!
+                  Pagamento Confirmado Automaticamente!
                 </h4>
                 <p className="text-sm text-stone-600 mt-1">
-                  Os seus benefícios e descontos de associado da LPCS foram renovados com sucesso.
+                  O seu pagamento foi processado com sucesso. Os benefícios e descontos de associado LPCS já se encontram ativos.
                 </p>
               </div>
 
@@ -198,13 +214,12 @@ export const QuotaPaymentModal: React.FC<QuotaPaymentModalProps> = ({
           ) : (
             /* Informações do Pagamento Pendente */
             <>
-              {/* Aviso de renovação condicionada */}
               <div className="p-3 bg-amber-50 border border-amber-200 rounded-xl text-xs text-amber-900 flex items-start gap-2.5">
                 <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
                 <div>
-                  <strong className="block font-semibold">Renovação condicionada ao pagamento:</strong>
+                  <strong className="block font-semibold">Renovação automática após liquidação:</strong>
                   <span>
-                    Os benefícios de associado (códigos de desconto e parcerias) apenas serão ativados após o pagamento ser efetivamente processado pelo gateway ou validado pela administração.
+                    Os benefícios de associado (códigos de desconto e parcerias) serão ativados automaticamente assim que a EuPago confirmar a receção do pagamento.
                   </span>
                 </div>
               </div>
@@ -216,6 +231,9 @@ export const QuotaPaymentModal: React.FC<QuotaPaymentModalProps> = ({
                   <strong className="font-display text-sm font-bold text-[#141619]">
                     {planLabel}
                   </strong>
+                  {details.gateway && (
+                    <span className="text-[10px] text-stone-400 block mt-0.5">{details.gateway}</span>
+                  )}
                 </div>
                 <div className="text-right">
                   <span className="text-stone-500 block">Montante a Pagar</span>
@@ -232,9 +250,11 @@ export const QuotaPaymentModal: React.FC<QuotaPaymentModalProps> = ({
                     <div className="flex items-center justify-between border-b border-stone-200 pb-2">
                       <span className="font-bold text-xs text-stone-700 flex items-center gap-1.5">
                         <CreditCard className="w-4 h-4 text-[#C81E2B]" />
-                        <span>Referência de Pagamento Multibanco</span>
+                        <span>Referência Multibanco · EuPago</span>
                       </span>
-                      <span className="text-[10px] text-stone-400 font-mono">Válido 48h</span>
+                      <span className="text-[10px] text-stone-400 font-mono">
+                        Válido {details.expires_in_hours || 48}h
+                      </span>
                     </div>
 
                     <div className="grid grid-cols-2 gap-3 text-xs">
@@ -242,11 +262,11 @@ export const QuotaPaymentModal: React.FC<QuotaPaymentModalProps> = ({
                         <span className="text-stone-500 text-[11px] block">Entidade:</span>
                         <div className="flex items-center gap-2 mt-0.5">
                           <strong className="font-mono text-sm tracking-wider text-[#141619]">
-                            {details.entity || '21876'}
+                            {details.entity || '11249'}
                           </strong>
                           <button
                             type="button"
-                            onClick={() => copyToClipboard(details.entity || '21876', 'entity')}
+                            onClick={() => copyToClipboard(details.entity || '11249', 'entity')}
                             className="text-stone-400 hover:text-stone-700"
                             title="Copiar Entidade"
                           >
@@ -277,7 +297,7 @@ export const QuotaPaymentModal: React.FC<QuotaPaymentModalProps> = ({
                           type="button"
                           onClick={() =>
                             copyToClipboard(
-                              details.reference || quotaData.reference.replace(/.*Ref:\s*/, ''),
+                              String(details.reference || quotaData.reference.replace(/.*Ref:\s*/, '')).replace(/\s+/g, ''),
                               'ref'
                             )
                           }
@@ -317,7 +337,7 @@ export const QuotaPaymentModal: React.FC<QuotaPaymentModalProps> = ({
                         Notificação enviada para {details.phone || 'o telemóvel'}
                       </strong>
                       <p className="text-xs text-stone-500 mt-1">
-                        Abra a aplicação MB WAY no seu telemóvel e confirme a transação de{' '}
+                        Abra a aplicação MB WAY no seu telemóvel e autorize o pagamento de{' '}
                         <strong className="text-[#141619]">{amountEuros}</strong>.
                       </p>
                     </div>
@@ -336,7 +356,7 @@ export const QuotaPaymentModal: React.FC<QuotaPaymentModalProps> = ({
                     <div className="flex items-center justify-between border-b border-stone-200 pb-2">
                       <span className="font-bold text-xs text-stone-700 flex items-center gap-1.5">
                         <CreditCard className="w-4 h-4 text-[#C81E2B]" />
-                        <span>Pagamento Seguro com Cartão</span>
+                        <span>Pagamento Seguro com Cartão · EuPago</span>
                       </span>
                       <span className="inline-flex items-center gap-1 text-[11px] text-emerald-700 font-semibold">
                         <ShieldCheck className="w-3.5 h-3.5" />
@@ -347,13 +367,25 @@ export const QuotaPaymentModal: React.FC<QuotaPaymentModalProps> = ({
                     <div className="text-xs text-stone-600 space-y-1">
                       <div className="flex justify-between">
                         <span>Gateway Oficial:</span>
-                        <strong className="text-[#141619]">Stripe / Reduniq Multibanco</strong>
+                        <strong className="text-[#141619]">{details.gateway || 'EuPago 3D-Secure'}</strong>
                       </div>
                       <div className="flex justify-between">
                         <span>Referência de Sessão:</span>
                         <span className="font-mono text-stone-500">{quotaData.reference}</span>
                       </div>
                     </div>
+
+                    {details.payment_url && (
+                      <a
+                        href={details.payment_url}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="w-full py-2.5 px-4 rounded-lg bg-[#141619] hover:bg-stone-800 text-white font-bold text-xs flex items-center justify-center gap-2 transition-colors"
+                      >
+                        <span>Abrir Página Segura EuPago (Cartão)</span>
+                        <ExternalLink className="w-3.5 h-3.5" />
+                      </a>
+                    )}
                   </div>
                 </div>
               )}
@@ -416,32 +448,21 @@ export const QuotaPaymentModal: React.FC<QuotaPaymentModalProps> = ({
                 </div>
               )}
 
-              {/* Botão de Simulação / Confirmação pelo Gateway Bancário */}
-              <div className="pt-2 space-y-2">
-                <button
-                  type="button"
-                  onClick={handleConfirmSimulation}
-                  disabled={processing}
-                  className="w-full py-3 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs transition-colors flex items-center justify-center gap-2 shadow-xs"
-                >
-                  {processing ? (
-                    <>
-                      <div className="w-3.5 h-3.5 border-2 border-white border-t-transparent rounded-full animate-spin" />
-                      <span>A verificar e processar transação no gateway...</span>
-                    </>
-                  ) : (
-                    <>
-                      <CheckCircle2 className="w-4 h-4" />
-                      <span>
-                        Simular Confirmação Bancária do Pagamento ({amountEuros})
-                      </span>
-                    </>
-                  )}
-                </button>
-
-                <p className="text-[11px] text-stone-400 text-center">
-                  Também pode ser validado pela administração na área de gestão LPCS.
-                </p>
+              {/* Estado de Verificação Automática em Tempo Real */}
+              <div className="pt-2 space-y-3">
+                <div className="p-3.5 rounded-xl bg-stone-50 border border-stone-200 flex items-center gap-3">
+                  <div className="w-8 h-8 rounded-full bg-amber-100 text-amber-700 flex items-center justify-center shrink-0">
+                    <RefreshCw className={`w-4 h-4 ${checkingNow ? 'animate-spin' : ''}`} />
+                  </div>
+                  <div className="text-xs">
+                    <strong className="text-[#141619] block">
+                      A aguardar confirmação automática do pagamento...
+                    </strong>
+                    <span className="text-stone-500 text-[11px] leading-snug block mt-0.5">
+                      Não necessita de confirmar manualmente. Assim que a plataforma EuPago processar o pagamento, os benefícios serão renovados automaticamente.
+                    </span>
+                  </div>
+                </div>
 
                 <div className="flex items-center justify-center pt-1">
                   <button
@@ -449,7 +470,7 @@ export const QuotaPaymentModal: React.FC<QuotaPaymentModalProps> = ({
                     onClick={onClose}
                     className="text-xs text-stone-500 hover:text-[#141619] underline"
                   >
-                    Guardar dados e pagar mais tarde
+                    Fechar e pagar mais tarde
                   </button>
                 </div>
               </div>

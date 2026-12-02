@@ -32,6 +32,12 @@ import {
   formatPortugueseDate,
 } from './mailer.ts';
 import { getSupabaseConfig, saveSupabaseConfig, syncAllDataToSupabase } from './supabase.ts';
+import {
+  createEuPagoPayment,
+  getEuPagoConfig,
+  saveEuPagoConfig,
+  verifyEuPagoWebhookKey,
+} from './eupago.ts';
 
 const router = Router();
 
@@ -950,7 +956,7 @@ da saúde e direitos humanos em Portugal.
   };
 }
 
-router.post('/quotas/pay', (req: Request, res: Response) => {
+router.post('/quotas/pay', async (req: Request, res: Response) => {
   const user = getSessionUser(req);
   if (!user) {
     return res.status(401).json({ error: 'Inicie sessão para pagar a quota.' });
@@ -980,111 +986,78 @@ router.post('/quotas/pay', (req: Request, res: Response) => {
 
   const validFromStr = startDate.toISOString().split('T')[0];
   const validUntilStr = endDate.toISOString().split('T')[0];
+  const externalIdentifier = `LPCS-Q-${user.id}-${Date.now().toString(36).toUpperCase()}`;
 
-  // Gerar dados específicos da plataforma de pagamento
-  let reference = '';
-  let paymentDetails: any = {};
+  try {
+    const gatewayResult = await createEuPagoPayment({
+      method: payment_method,
+      amountCents,
+      planType: plan_type,
+      identifier: externalIdentifier,
+      email: user.email,
+      phone: phone_mbway || user.phone || '',
+      memberNumber: user.member_number,
+      originUrl: `${req.protocol}://${req.get('host')}`,
+    });
 
-  if (payment_method === 'mbway') {
-    const phone = (phone_mbway || user.phone || '').trim().replace(/\s+/g, '');
-    reference = `MBWAY-${phone || '9XXXXXXXX'}`;
-    paymentDetails = {
-      method: 'mbway',
-      phone: phone || user.phone,
-      amount: plan_type === 'semestral' ? '17,50 €' : '35,00 €',
+    // Registar a quota como PENDENTE de confirmação efetiva da gateway (EuPago / Administração)
+    const result = db.prepare(`
+      INSERT INTO quotas (
+        user_id, plan_type, amount_cents, payment_method, reference, status, valid_from, valid_until, payment_details, external_identifier, eupago_trid
+      ) VALUES (?, ?, ?, ?, ?, 'pendente', ?, ?, ?, ?, ?)
+    `).run(
+      user.id,
+      plan_type,
+      amountCents,
+      payment_method,
+      gatewayResult.reference,
+      validFromStr,
+      validUntilStr,
+      JSON.stringify(gatewayResult.paymentDetails),
+      externalIdentifier,
+      gatewayResult.trid || null
+    );
+
+    const quotaId = Number(result.lastInsertRowid);
+
+    logAudit(
+      user.id,
+      'quota_pedido_gerado',
+      `Pedido EuPago (${gatewayResult.mode}) para quota ${plan_type} (${(amountCents / 100).toFixed(2)}€ via ${payment_method}) gerado como pendente (#${quotaId}, ref ${externalIdentifier})`,
+      req.ip,
+      req.headers['user-agent']
+    );
+
+    return res.json({
+      success: true,
+      quota_id: quotaId,
+      status: 'pendente',
+      plan_type,
       amount_cents: amountCents,
-      expires_in_minutes: 5,
-      instruction:
-        'Foi enviada uma notificação para o seu telemóvel. Abra a aplicação MB WAY e autorize o pagamento no prazo de 5 minutos.',
-    };
-  } else if (payment_method === 'multibanco') {
-    const ent = '21876';
-    const rawRef = Math.floor(100000000 + Math.random() * 900000000).toString();
-    const formattedRef = rawRef.replace(/(\d{3})(\d{3})(\d{3})/, '$1 $2 $3');
-    reference = `Ent: ${ent} | Ref: ${formattedRef}`;
-    paymentDetails = {
-      method: 'multibanco',
-      entity: ent,
-      reference: formattedRef,
-      amount: plan_type === 'semestral' ? '17,50 €' : '35,00 €',
-      amount_cents: amountCents,
-      expires_in_hours: 48,
-      instruction:
-        'Dirija-se a uma caixa Multibanco ou utilize o Homebanking na opção "Pagamentos de Serviços/Compras" introduzindo a Entidade, Referência e Montante indicados.',
-    };
-  } else if (payment_method === 'card') {
-    const cardRef = `CARD-${Math.random().toString(36).substring(2, 8).toUpperCase()}`;
-    reference = cardRef;
-    paymentDetails = {
-      method: 'card',
-      gateway: 'Reduniq / Stripe 3D-Secure',
-      reference: cardRef,
-      amount: plan_type === 'semestral' ? '17,50 €' : '35,00 €',
-      amount_cents: amountCents,
-      instruction:
-        'Introduza os dados do seu cartão bancário (Visa / Mastercard) para débito direto seguro com verificação 3D-Secure.',
-    };
-  } else {
-    const transfRef = `LPCS-${user.member_number || user.id}-${Date.now().toString().slice(-4)}`;
-    reference = transfRef;
-    paymentDetails = {
-      method: 'transferencia',
-      iban: 'PT50 0033 0000 4567 8901 2345 6',
-      holder: 'Liga Portuguesa Contra a SIDA (LPCS)',
-      reference: transfRef,
-      amount: plan_type === 'semestral' ? '17,50 €' : '35,00 €',
-      amount_cents: amountCents,
-      instruction:
-        'Efetue a transferência para o IBAN indicado e coloque obrigatoriamente a referência no descritivo da transferência bancária.',
-    };
+      payment_method,
+      reference: gatewayResult.reference,
+      external_identifier: externalIdentifier,
+      gateway: gatewayResult.gateway,
+      mode: gatewayResult.mode,
+      env: gatewayResult.env,
+      payment_details: gatewayResult.paymentDetails,
+      valid_until_expected: validUntilStr,
+      message:
+        'Dados de pagamento gerados na plataforma. A confirmação e renovação dos benefícios serão automáticas assim que o pagamento for liquidado.',
+    });
+  } catch (err: any) {
+    console.error('Erro ao criar pedido EuPago:', err);
+    return res.status(502).json({
+      error: err?.message || 'Erro ao comunicar com a plataforma de pagamentos EuPago.',
+    });
   }
-
-  // Registar a quota como PENDENTE de pagamento efetivo na plataforma
-  const result = db.prepare(`
-    INSERT INTO quotas (
-      user_id, plan_type, amount_cents, payment_method, reference, status, valid_from, valid_until, payment_details
-    ) VALUES (?, ?, ?, ?, ?, 'pendente', ?, ?, ?)
-  `).run(
-    user.id,
-    plan_type,
-    amountCents,
-    payment_method,
-    reference,
-    validFromStr,
-    validUntilStr,
-    JSON.stringify(paymentDetails)
-  );
-
-  const quotaId = Number(result.lastInsertRowid);
-
-  logAudit(
-    user.id,
-    'quota_pedido_gerado',
-    `Pedido de quota ${plan_type} (${(amountCents / 100).toFixed(2)}€ via ${payment_method}) gerado como pendente (#${quotaId})`,
-    req.ip,
-    req.headers['user-agent']
-  );
-
-  return res.json({
-    success: true,
-    quota_id: quotaId,
-    status: 'pendente',
-    plan_type,
-    amount_cents: amountCents,
-    payment_method,
-    reference,
-    payment_details: paymentDetails,
-    valid_until_expected: validUntilStr,
-    message:
-      'Pedido de pagamento gerado na plataforma. O benefício de associado apenas será renovado após a liquidação efetiva do pagamento.',
-  });
 });
 
-// Endpoint para simulação de confirmação pelo gateway ou pelo associado no teste
-router.post('/quotas/:id/confirm-simulation', (req: Request, res: Response) => {
+// Endpoint de consulta automática de estado (polling em tempo real após pagamento na EuPago)
+router.get('/quotas/:id/status', (req: Request, res: Response) => {
   const user = getSessionUser(req);
   if (!user) {
-    return res.status(401).json({ error: 'Inicie sessão para confirmar o pagamento.' });
+    return res.status(401).json({ error: 'Não autenticado.' });
   }
 
   const quotaId = Number(req.params.id);
@@ -1094,25 +1067,33 @@ router.post('/quotas/:id/confirm-simulation', (req: Request, res: Response) => {
   }
 
   if (quota.user_id !== user.id && user.is_admin !== 1) {
-    return res.status(403).json({ error: 'Não tem permissão para aceder a esta quota.' });
+    return res.status(403).json({ error: 'Sem permissão.' });
   }
 
-  const result = processAndConfirmQuota(
-    quotaId,
-    `gateway_${quota.payment_method}_autorizado`,
-    req.ip,
-    req.headers['user-agent']
-  );
-
-  if (!result.ok) {
-    return res.status(400).json({ error: result.error });
+  let parsedDetails = null;
+  try {
+    if (quota.payment_details) parsedDetails = JSON.parse(quota.payment_details);
+  } catch {
+    // ignore
   }
 
   return res.json({
-    success: true,
-    message: result.message,
-    valid_until: result.valid_until,
-    quota: result.quota,
+    id: quota.id,
+    status: quota.status,
+    paid: quota.status === 'pago',
+    plan_type: quota.plan_type,
+    amount_cents: quota.amount_cents,
+    payment_method: quota.payment_method,
+    reference: quota.reference,
+    valid_from: quota.valid_from,
+    valid_until: quota.valid_until,
+    paid_at: quota.paid_at,
+    confirmed_by: quota.confirmed_by,
+    payment_details: parsedDetails,
+    quota: {
+      ...quota,
+      payment_details: parsedDetails,
+    },
   });
 });
 
@@ -4295,6 +4276,150 @@ router.post('/admin/supabase-sync', requireAdmin, async (req: Request, res: Resp
       error: err?.message || 'Erro ao sincronizar com o Supabase.',
     });
   }
+});
+
+// ==========================================
+// INTEGRAÇÃO EUPAGO (WEBHOOK & CONFIGURAÇÃO ADMIN)
+// ==========================================
+
+// Webhook oficial EuPago (suporta Webhooks 1.0 via GET/POST e Webhooks 2.0 JSON)
+router.all('/webhooks/eupago', (req: Request, res: Response) => {
+  try {
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const query = req.query && typeof req.query === 'object' ? req.query : {};
+
+    // Detetar Webhook 2.0 ({ transactions: { ... } }) vs Webhook 1.0 (query/form)
+    const tx = body.transactions || null;
+
+    const incomingKey =
+      (query.chave_api as string) ||
+      (body.chave_api as string) ||
+      (req.headers['x-eupago-key'] as string) ||
+      null;
+
+    if (!verifyEuPagoWebhookKey(incomingKey)) {
+      return res.status(403).json({ ok: false, error: 'Chave de webhook EuPago inválida.' });
+    }
+
+    if (tx && tx.status && String(tx.status).toLowerCase() !== 'paid') {
+      // Estado não pago (ex.: Expired, Failed) - reconhecer receção com 200 OK
+      return res.status(200).json({ ok: true, ignored: true, status: tx.status });
+    }
+
+    const identifier = String(
+      tx?.identifier || query.identificador || body.identificador || ''
+    ).trim();
+    const rawRef = String(
+      tx?.reference || query.referencia || body.referencia || ''
+    )
+      .replace(/\s+/g, '')
+      .trim();
+    const trid = String(
+      tx?.trid || query.transacao || body.transacao || ''
+    ).trim();
+    const methodLabel = String(
+      tx?.method || query.mp || body.mp || 'eupago'
+    ).trim();
+    const valorRaw =
+      tx?.amount?.value !== undefined
+        ? tx.amount.value
+        : query.valor !== undefined
+        ? query.valor
+        : body.valor;
+
+    let quota: any = null;
+
+    if (identifier) {
+      quota = db
+        .prepare('SELECT * FROM quotas WHERE external_identifier = ?')
+        .get(identifier);
+    }
+    if (!quota && trid) {
+      quota = db.prepare('SELECT * FROM quotas WHERE eupago_trid = ?').get(trid);
+    }
+    if (!quota && rawRef) {
+      const formattedRef = rawRef.replace(/(\d{3})(\d{3})(\d{3})/, '$1 $2 $3');
+      quota = db
+        .prepare(
+          'SELECT * FROM quotas WHERE reference = ? OR reference LIKE ? OR payment_details LIKE ?'
+        )
+        .get(rawRef, `%${formattedRef}%`, `%${rawRef}%`);
+    }
+
+    if (!quota) {
+      return res.status(404).json({ ok: false, error: 'Quota correspondente não encontrada.' });
+    }
+
+    if (quota.status === 'pago') {
+      return res.status(200).json({ ok: true, already_paid: true, quota_id: quota.id });
+    }
+
+    if (valorRaw !== undefined && valorRaw !== null && valorRaw !== '') {
+      const incomingCents = Math.round(Number(valorRaw) * 100);
+      if (!Number.isNaN(incomingCents) && Math.abs(incomingCents - quota.amount_cents) > 5) {
+        return res.status(400).json({
+          ok: false,
+          error: `Montante recebido (${incomingCents}) diverge do esperado (${quota.amount_cents}).`,
+        });
+      }
+    }
+
+    const confirmedBy = `eupago_webhook:${methodLabel}${trid ? `#${trid}` : ''}`;
+    const result = processAndConfirmQuota(
+      quota.id,
+      confirmedBy,
+      req.ip,
+      req.headers['user-agent']
+    );
+
+    if (!result.ok) {
+      return res.status(400).json({ ok: false, error: result.error });
+    }
+
+    return res.status(200).json({
+      ok: true,
+      confirmed: true,
+      quota_id: quota.id,
+      valid_until: result.valid_until,
+    });
+  } catch (err: any) {
+    console.error('Erro no webhook EuPago:', err);
+    return res.status(500).json({ ok: false, error: 'Erro interno no callback EuPago.' });
+  }
+});
+
+router.get('/admin/eupago/config', requireAdmin, (_req: Request, res: Response) => {
+  return res.json(getEuPagoConfig());
+});
+
+router.post('/admin/eupago/config', requireAdmin, (req: Request, res: Response) => {
+  const admin = getSessionUser(req)!;
+  const { env, apiKey, webhookKey, defaultEntity } = req.body;
+
+  saveEuPagoConfig({
+    env: env === 'production' ? 'production' : 'sandbox',
+    apiKey: typeof apiKey === 'string' ? apiKey : undefined,
+    webhookKey: typeof webhookKey === 'string' ? webhookKey : undefined,
+    defaultEntity: typeof defaultEntity === 'string' ? defaultEntity : undefined,
+  });
+
+  const updated = getEuPagoConfig();
+
+  logAudit(
+    admin.id,
+    'admin_config_eupago',
+    `Configuração EuPago atualizada (ambiente: ${updated.env}, API Key configurada: ${updated.hasApiKey ? 'sim' : 'não'})`,
+    req.ip,
+    req.headers['user-agent']
+  );
+
+  return res.json({
+    success: true,
+    config: updated,
+    message: updated.hasApiKey
+      ? `Integração EuPago configurada em modo ${updated.env === 'production' ? 'Produção' : 'Sandbox'}.`
+      : 'Modo Sandbox Local ativado (sem chave API externa).',
+  });
 });
 
 export default router;

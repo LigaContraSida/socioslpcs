@@ -48,6 +48,11 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
         console.error('Failed to load quota history:', err);
         setLoadingHistory(false);
       });
+
+    if (window.location.search.includes('pagamento=sucesso')) {
+      onRefreshUser();
+      window.history.replaceState({}, '', '/dashboard');
+    }
   }, []);
 
   const loadQuotaHistory = () => {
@@ -55,6 +60,28 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
       .then((r) => r.json())
       .then((d) => setQuotas(d.quotas || []));
   };
+
+  // Atualização automática em segundo plano se existirem quotas pendentes
+  useEffect(() => {
+    const hasPending = quotas.some((q) => q.status === 'pendente');
+    if (!hasPending) return;
+
+    const timer = setInterval(() => {
+      fetch('/api/quotas/history', { credentials: 'same-origin' })
+        .then((r) => r.json())
+        .then((d) => {
+          const updated: Quota[] = d.quotas || [];
+          const stillPending = updated.some((q) => q.status === 'pendente');
+          if (!stillPending) {
+            onRefreshUser();
+          }
+          setQuotas(updated);
+        })
+        .catch(() => {});
+    }, 4000);
+
+    return () => clearInterval(timer);
+  }, [quotas, onRefreshUser]);
 
   const handlePayQuota = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -409,25 +436,34 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
             </div>
           )}
 
-          <button
-            type="submit"
-            disabled={paying}
-            className="px-7 py-3 rounded-lg bg-[#C81E2B] hover:bg-[#A11622] text-white font-semibold text-sm transition-colors flex items-center justify-center gap-2 tabular-nums"
-          >
-            {paying ? (
-              <>
-                <div className="w-4 h-4 border-2 border-white border-t-transparent rounded-full animate-spin" />
-                <span>A processar quota...</span>
-              </>
-            ) : (
-              <>
-                <CreditCard className="w-4 h-4" />
-                <span>
-                  Confirmar Pagamento de {selectedPlan === 'semestral' ? '17,50 €' : '35,00 €'}
-                </span>
-              </>
-            )}
-          </button>
+          <div className="space-y-2">
+            <button
+              type="submit"
+              disabled={paying}
+              className="px-7 py-3 rounded-lg bg-[#C81E2B] hover:bg-[#A11622] text-white font-semibold text-sm transition-colors flex items-center justify-center gap-2 tabular-nums"
+            >
+              {paying ? (
+                <>
+                  <div className="w-4 h-4 border-2 border-white border-t-transparent rounded-full animate-spin" />
+                  <span>A ligar à plataforma EuPago...</span>
+                </>
+              ) : (
+                <>
+                  <CreditCard className="w-4 h-4" />
+                  <span>
+                    {paymentMethod === 'mbway'
+                      ? `Enviar Pedido MB WAY (${selectedPlan === 'semestral' ? '17,50 €' : '35,00 €'})`
+                      : paymentMethod === 'multibanco'
+                      ? `Gerar Referência Multibanco (${selectedPlan === 'semestral' ? '17,50 €' : '35,00 €'})`
+                      : `Prosseguir para Pagamento com Cartão (${selectedPlan === 'semestral' ? '17,50 €' : '35,00 €'})`}
+                  </span>
+                </>
+              )}
+            </button>
+            <p className="text-[11px] text-stone-500">
+              Integração EuPago: os benefícios são renovados automaticamente após a confirmação efetiva do pagamento.
+            </p>
+          </div>
         </form>
       </div>
 

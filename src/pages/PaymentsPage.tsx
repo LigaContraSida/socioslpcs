@@ -52,6 +52,27 @@ export const PaymentsPage: React.FC<PaymentsPageProps> = ({ user, onRefreshUser 
     loadData();
   }, []);
 
+  useEffect(() => {
+    const hasPending = quotas.some((q) => q.status === 'pendente');
+    if (!hasPending) return;
+
+    const timer = setInterval(() => {
+      fetch('/api/quotas/history', { credentials: 'same-origin' })
+        .then((res) => res.json())
+        .then((data) => {
+          const updated: Quota[] = data.quotas || [];
+          if (!updated.some((q) => q.status === 'pendente')) {
+            onRefreshUser();
+          }
+          setQuotas(updated);
+          setReceipts(data.receipts || []);
+        })
+        .catch(() => {});
+    }, 4000);
+
+    return () => clearInterval(timer);
+  }, [quotas, onRefreshUser]);
+
   const handleUploadSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!selectedFile) {

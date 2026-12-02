@@ -232,6 +232,8 @@ export function initDb() {
   ensureColumn('quotas', 'paid_at', 'TEXT');
   ensureColumn('quotas', 'confirmed_by', 'TEXT');
   ensureColumn('quotas', 'payment_details', 'TEXT');
+  ensureColumn('quotas', 'external_identifier', 'TEXT');
+  ensureColumn('quotas', 'eupago_trid', 'TEXT');
   ensureColumn('partner_inquiries', 'counter_signed_protocol_name', 'TEXT');
   ensureColumn('partner_inquiries', 'counter_signed_protocol_mime', 'TEXT');
   ensureColumn('partner_inquiries', 'counter_signed_protocol_base64', 'TEXT');
